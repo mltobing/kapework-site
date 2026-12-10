@@ -2,7 +2,7 @@ import { themes, paperSizes, validateSchedule, getStepIllustration } from './mod
 import { illustrationSVG, illustrationURL } from './illustrations.js';
 import { cropPhoto, rasterizeSVG } from './images.js';
 
-let assetsPromise, measuringDoc;
+let assetsPromise, measuringDoc, glyphMap = null;
 function base64(buffer) { let out=''; const bytes=new Uint8Array(buffer);for(let i=0;i<bytes.length;i+=8192)out+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(out); }
 async function printAssets(){
  if(!assetsPromise)assetsPromise=(async()=>{
@@ -13,7 +13,7 @@ async function printAssets(){
    const font=new FontFace('MyPlanNoto',bytes);await font.load();document.fonts.add(font);
    const jsPDF=globalThis.jspdf?.jsPDF;if(!jsPDF)throw new Error('The PDF tool could not load. Refresh and try again.');
    const makeDoc=(paper)=>{const p=paperSizes[paper];const doc=new jsPDF({orientation:'portrait',unit:'pt',format:[p.width,p.height],compress:true,putOnlyUsedFonts:true});doc.addFileToVFS('NotoSans-Regular.ttf',encoded);doc.addFont('NotoSans-Regular.ttf','MyPlanNoto','normal');doc.setFont('MyPlanNoto','normal');return doc;};
-   measuringDoc=makeDoc('letter');return {makeDoc,encoded};
+   measuringDoc=makeDoc('letter');glyphMap=measuringDoc.getFont().metadata?.cmap?.unicode?.codeMap||null;return {makeDoc,encoded};
  })().catch(error=>{assetsPromise=null;throw error;});
  return assetsPromise;
 }
@@ -23,6 +23,20 @@ export function wrapText(text,maxWidth,size){
  const lines=[];for(const paragraph of text.split(/\r?\n/)){let line='';for(const word of paragraph.trim().split(/\s+/)){const trial=line?`${line} ${word}`:word;if(width(trial,size)<=maxWidth){line=trial;continue;}if(line){lines.push(line);line='';}if(width(word,size)>maxWidth){let chunk='';for(const char of word){if(chunk&&width(chunk+char,size)>maxWidth){lines.push(chunk);chunk='';}chunk+=char;}line=chunk;}else line=word;}lines.push(line);}return lines;
 }
 const labelLineHeight = 1.2, captionLineHeight = 1.3, captionGap = 3;
+/** Characters the embedded print font cannot draw (control characters ignored). */
+export function unsupportedCharacters(schedule, codeMap) {
+ if (!codeMap) return [];
+ const text = [schedule.title, ...schedule.steps.flatMap(s => [s.label, s.caption]),
+   ...(schedule.reward ? [schedule.reward.label, schedule.reward.caption] : [])].join('');
+ const missing = new Set();
+ for (const c of text) if (c.charCodeAt(0) > 31 && !codeMap[c.codePointAt(0)]) missing.add(c);
+ return [...missing];
+}
+/** Loads the print font once, then reports characters a PDF could not include. */
+export async function findUnsupportedCharacters(schedule) {
+ await printAssets();
+ return unsupportedCharacters(schedule, glyphMap);
+}
 function rowText(step, textWidth, labelSize, captionSize) {
  const labelLines = wrapText(step.label, textWidth, labelSize);
  const captionLines = wrapText(step.caption, textWidth, captionSize);
@@ -144,7 +158,8 @@ async function rowImagesSVG(row,resolvePhoto) {
  return output;
 }
 export async function renderPreview(schedule,resolvePhoto){
- const {encoded}=await printAssets();const layout=inspectLayout(schedule),{paper,margin,theme,titleSize,titleLines,labelSize,captionSize}=layout;
+ // printAssets registers MyPlanNoto with document.fonts, which inline SVG text uses.
+ await printAssets();const layout=inspectLayout(schedule),{paper,margin,theme,titleSize,titleLines,labelSize,captionSize}=layout;
  let body=`<rect width="${paper.width}" height="${paper.height}" fill="white"/>${textSVG(titleLines,margin,margin+titleSize,titleSize,'#263e3a')}`;
  if(!layout.ok){body+=textSVG(['Let’s make a little more room.'],margin,margin+titleSize*titleLines.length*1.2+65,20,theme.accent);const msg=wrapText(layout.issues[0],paper.width-margin*2,15);body+=textSVG(msg,margin,margin+titleSize*titleLines.length*1.2+96,15,'#475956');}
  else for(const card of layout.cards){
@@ -163,7 +178,7 @@ export async function renderPreview(schedule,resolvePhoto){
    body+=textSVG(r.captionLines,r.textX,r.captionY,captionSize,'#52645f','start',captionLineHeight);
    body+=await rowImagesSVG(r,resolvePhoto);
  }
- const host=document.createElement('div');host.innerHTML=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${paper.width} ${paper.height}" width="${paper.width}" height="${paper.height}" role="img" aria-label="${escape(schedule.title||'Our plan')} printable schedule"><defs><style>@font-face{font-family:MyPlanNoto;src:url(data:font/ttf;base64,${encoded}) format('truetype')}</style></defs>${body}</svg>`;const svg=host.firstElementChild;svg.dataset.layoutValid=String(layout.ok);return svg;
+ const host=document.createElement('div');host.innerHTML=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${paper.width} ${paper.height}" width="${paper.width}" height="${paper.height}" role="img" aria-label="${escape(schedule.title||'Our plan')} printable schedule">${body}</svg>`;const svg=host.firstElementChild;svg.dataset.layoutValid=String(layout.ok);return svg;
 }
 function pdfText(doc,lines,x,y,size,color,lineHeight=1.2,align='left'){doc.setFontSize(size);doc.setTextColor(color);for(let i=0;i<lines.length;i++)doc.text(String(lines[i]),x,y+i*size*lineHeight,{align});}
 async function pdfPicture(doc,picture,r,resolvePhoto){const canvas=picture.kind==='illustration'?await rasterizeSVG(illustrationSVG(picture.id),1000,900):await cropPhoto(await resolvePhoto(picture.assetId),picture.crop,Math.ceil(r.width*4),Math.ceil(r.height*4));let target={...r};if(picture.kind==='illustration'){const ratio=1000/900;if(r.width/r.height>ratio){target.width=r.height*ratio;target.x+= (r.width-target.width)/2;}else{target.height=r.width/ratio;target.y+=(r.height-target.height)/2;}}doc.addImage(canvas.toDataURL('image/jpeg',.94),'JPEG',target.x,target.y,target.width,target.height);}
@@ -174,8 +189,7 @@ async function pdfRowImages(doc,row,resolvePhoto) {
 export async function createPdf(schedule,resolvePhoto){
  const {makeDoc}=await printAssets(),l=inspectLayout(schedule);if(!l.ok)throw new Error(l.issues.join(' '));const doc=makeDoc(schedule.print.paper);
  // Never silently substitute missing glyphs in a child's name or routine text.
- const cmap=doc.getFont().metadata?.cmap?.unicode?.codeMap;const allText=[schedule.title,...schedule.steps.flatMap(s=>[s.label,s.caption]),...(schedule.reward?[schedule.reward.label,schedule.reward.caption]:[])].join('');
- if (cmap && [...allText].some(c => c.charCodeAt(0) > 31 && !cmap[c.codePointAt(0)])) {
+ if (unsupportedCharacters(schedule, doc.getFont().metadata?.cmap?.unicode?.codeMap).length) {
    const message = 'A character in this routine is not supported by the print font. Remove emoji or use a supported spelling before downloading. Your editable schedule is still saved.';
    const error = new Error(message);
    error.userMessage = message;

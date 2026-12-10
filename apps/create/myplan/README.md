@@ -26,6 +26,7 @@ Netlify's normal Git-connected pipeline runs the full tests before generating pu
 - `print.js`: shared page geometry, local font metrics, SVG page preview and actual embedded single-page PDF.
 - `storage.js`: schedule/photo persistence, durable local saves, account isolation, upload ordering, retries, optimistic concurrency and editable backups. Authentication uses the suite client in `/shared/auth.js`.
 - `main.js`: editor, schedule library, native pickers, crop dialog, mobile preview, authentication and output actions.
+- `diagnostics.js`: content-free problem codes sent to `/.netlify/functions/myplan-diagnostic` (see below).
 - `sw.js`: caches only public application assets. No authenticated response, schedule or photo enters Cache Storage.
 
 ## Configuration and authentication
@@ -40,7 +41,7 @@ Netlify build variables:
 
 Google sign-in uses the shared Kapework account service and a same-origin PKCE callback at `/shared/auth/callback.html`. New self-registration is Google-only once the provider and migration 016's Before User Created hook are configured. Existing-account password sign-in remains available; email OTP requests use `shouldCreateUser: false`. This source implementation does not establish that production activation is complete. See the [shared Google sign-in runbook](../../../docs/google-sign-in.md) for activation order, exact callbacks, the signup hook, and validation.
 
-The shared client uses Supabase's default auth storage key. A previous `kapework-myplan-auth` session is adopted only if no shared session already exists, then consumed so it cannot return after sign-out. Sessions remain separate by browser origin: a Ma sign-in on its subdomain does not automatically sign in here. Guest drafts are added to an account only by the explicit account-dialog action, including after Google returns.
+The shared client uses Supabase's default auth storage key. A previous `kapework-myplan-auth` session is adopted only if no shared session already exists, then consumed so it cannot return after sign-out. Sessions remain separate by browser origin: a Ma sign-in on its subdomain does not automatically sign in here. Guest drafts are added to an account only by the explicit account-dialog action, including after Google returns. Adding a draft writes the account copy, its pictures and an "added to this account" mark on the device draft in one IndexedDB transaction, so repeating the action, a second tab or an interrupted claim never adds it twice. A routine with identical content already in the account (including copies made by the earlier copy-only claim) is recognised instead of duplicated. Device drafts are never removed by claiming; editing one afterwards makes it eligible again. A draft whose picture is missing stays on the device and does not stop the others.
 
 Before enabling magic links, verify the exact production email redirect `https://create.kapework.com/myplan/` and any exact approved preview URL in Supabase Authentication URL Configuration. PKCE links must open in the same browser that requested them; request a separate sign-in on another device. The Google callback allowlist does not replace the email-return entry. Keep `MYPLAN_MAGIC_LINK_ENABLED` off until that journey is tested; do not add broad redirect wildcards.
 
@@ -72,9 +73,17 @@ IndexedDB `kapework-myplan-v1` keeps schedules and JPEG blobs in separate stores
 
 Local commits and cloud success have distinct visible states. Cloud sync uploads pictures before saving the record. Network calls time out after 20 seconds and retry on reconnection, focus, manual sync or further edits. An expired session or failed upload leaves the local copy intact. Network operations bind their original account token and abort local changes after an account switch, including switches during uploads or imports. A version conflict preserves both schedules; the open editor follows the conflict copy.
 
+Sync failures are classified. A routine that the server refuses as invalid, that refers to a picture which exists nowhere, or whose newer cloud version this client cannot read is set aside: it stays saved and unsynced on the device, is retried after its next edit (never in a tight loop), and the other routines continue. Account switches, expired sign-in, connection problems and unexpected errors stop the whole run, as before. The status bar distinguishes "check your connection", "sign in again" and "N schedules could not sync". A cloud routine saved by a newer My Plan is skipped, leaving the device copy unchanged, until the page is reloaded.
+
 `Export editable backup` downloads `.myplan.json` containing the schedule, settings, original normalized JPEGs and crops. Import validates all content first, remaps identifiers and adds an independent schedule. The limit is 80 MiB. A PDF is not an editable backup. Sign-out hides account drafts but intentionally retains their recoverable local storage; users of shared devices should also clear site data when finished.
 
 Deletion removes the schedule from the library, clears its cloud document content, and keeps a small versioned tombstone to prevent offline resurrection. Immutable photo blobs can be referenced by duplicate or offline schedules and are retained. **Maintenance limitation:** orphan-photo garbage collection / immediate media erasure is not implemented; add an owner-authorized purge with an offline recovery grace period before promising complete deletion of photos. Do not blindly delete blobs while duplicates or offline drafts can still reference them.
+
+## Diagnostics
+
+My Plan logs nothing containing private content. To make silent failures visible to the owner, `src/diagnostics.js` sends one of a fixed list of codes (for example `sync.rejected`, `local.save_failed`, `pdf.failed`) with only the app version, an HTTP status number, a small count and two booleans (online, signed in). Each code is sent at most once per page load, by `sendBeacon` to the same-origin Netlify function `myplan-diagnostic`. The function accepts exactly those fields, refuses anything else (including any text), allows only Kapework origins or same-origin beacons, rate-limits per address, reduces the user agent to a platform family, and inserts into `app_errors` with `source = 'myplan'`. Connection failures and account switches are expected and are not reported. A test keeps the browser and server code lists identical.
+
+**Prerequisite:** `app_errors` comes from `supabase-migrations/002_app_errors.sql`. On 10 December 2026 that table did not exist in the production project, so these reports (and every existing `logError` call in Netlify Functions) are dropped until migration 002 is applied. The function returns 503 and logs only the database error code in that case; the app is unaffected.
 
 ## Print behaviour
 
@@ -84,7 +93,7 @@ US Letter portrait permits up to 12 short rows; 11 × 17 portrait permits up to 
 
 Existing photo assets and crop coordinates are retained. A legacy photo without a companion illustration uses the matching generic starter illustration when its label is recognized, otherwise a neutral star that the parent can change. The new square photo frame can show a different part of an old photo even with the same stored crop coordinates; Recrop adjusts its framing without altering the saved original JPEG.
 
-The preview, crop dialog and PDF share geometry. Locally vendored jsPDF 4.2.1 and Noto Sans generate one actual PDF with vector text and embedded images. The illustration source is SVG; PDF illustrations are consistently rasterized at print quality. No remote/private URLs are needed to open the finished PDF. The font supports Latin, Greek and Cyrillic; unsupported glyphs produce a visible error rather than broken PDF text. Other scripts/emoji require an additional locally licensed font.
+The preview, crop dialog and PDF share geometry. Locally vendored jsPDF 4.2.1 and Noto Sans generate one actual PDF with vector text and embedded images. The illustration source is SVG; PDF illustrations are consistently rasterized at print quality. No remote/private URLs are needed to open the finished PDF. The font supports Latin, Greek and Cyrillic; unsupported glyphs produce a visible error rather than broken PDF text. The editor checks every field against the font while typing: if a character such as an emoji is unsupported, a note beside the preview (and in the phone preview) names it and disables only Download PDF. Print still works because the browser can use a device font for that character. The page preview uses the font registered once with `document.fonts`, not a copy embedded in every preview SVG. Other scripts/emoji require an additional locally licensed font.
 
 Print invokes the browser's print dialog with the same single-page SVG. The sheet excludes navigation, controls, dates, checkboxes and progress. Printer hardware margins and print-dialog overrides remain device-dependent; use portrait and actual size / fit-to-printable-area as needed.
 
@@ -110,3 +119,12 @@ Still manual: real iPhone Safari camera/HEIC selection, force-suspension while c
 Migration 017 was applied to the existing Kapework Supabase project before releasing the new client. All 27 live picture/document compatibility assertions passed in a rolled-back transaction. The migration extends validation only; it does not rewrite saved routines or change ownership rules. The complete repository suite passed 583 tests (497 existing/server, 46 My Plan, 40 shared-auth/origin/UI).
 
 Chrome on macOS also verified native photo selection, independent illustration changes, recropping, photo removal and Undo, reload persistence, and the 390-pixel editor/preview with no horizontal overflow and exact return to the prior scroll position. Printed crops now use square frames; existing original photos and crop coordinates are retained for further adjustment.
+
+## Reliability batch validation on 10 December 2026
+
+- **612 automated tests passed:** 497 existing/server, 66 My Plan (20 new: claiming, sync isolation, diagnostics payloads, unsupported characters), 49 shared-auth/origin/UI plus the diagnostics function (9 new). The new claim and sync tests were also run against the previous code: 13 of the 15 that can run there fail, as expected. The two that pass on both versions because they guard against regressions.
+- **Upgrade in Chromium:** a routine with a caption, photo and reward created by the previous release in a persistent browser profile reopened intact under this code (photo rendered, edits persisted across reload, no console errors, service worker active).
+- **Rendering:** preview and print-media output are pixel-identical to the previous release for that routine; print and PDF still embed Noto Sans. Each preview SVG fell from about 773,000 to 13,600 characters.
+- **Browser behaviour:** live unsupported-character note with only Download PDF disabled (desktop and iPhone 13 emulation, no horizontal overflow); the layout note and its 11 × 17 action now also work inside the phone preview; one content-free beacon per code; claiming twice in real browser IndexedDB added each draft once and left device copies in place.
+- **Not verified here:** a real Supabase account sync, the deployed Netlify function, Safari/iOS devices and physical printing. Check the deploy preview before merging.
+
