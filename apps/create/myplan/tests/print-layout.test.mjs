@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRoutine, createStep, withPhoto } from '../src/model.js';
-import { inspectLayout } from '../src/print.js';
+import { inspectLayout, unsupportedCharacters } from '../src/print.js';
 
 function routine(count, paper='letter', photos=false) {
   const schedule=createRoutine('blank');
@@ -127,4 +127,19 @@ test('overcrowding gives practical adjustments instead of tiny text or a second 
   assert.equal(layout.labelSize,22);
   assert.equal(layout.captionSize,11.5);
   assert.equal(inspectLayout(createRoutine('blank')).ok,false);
+});
+
+test('unsupported print characters are found in every text field, once each', () => {
+  // Synthetic font map: printable ASCII plus é. Real maps come from Noto Sans.
+  const codeMap = {};
+  for (let c = 32; c < 127; c++) codeMap[c] = c;
+  codeMap['é'.codePointAt(0)] = 1;
+  const schedule = createRoutine('bedtime');
+  assert.deepEqual(unsupportedCharacters(schedule, codeMap), []);
+  schedule.title = 'Café bedtime\nfor us';
+  schedule.steps[0].label = 'Bath 🛁';
+  schedule.steps[1].caption = 'Two 🛁 and a ⭐️';
+  schedule.reward = { label: 'Sticker ⭐', caption: '', picture: { kind: 'illustration', id: 'star' } };
+  assert.deepEqual(unsupportedCharacters(schedule, codeMap), ['🛁', '⭐', '\uFE0F']);
+  assert.deepEqual(unsupportedCharacters(schedule, null), [], 'unknown until the font has loaded');
 });

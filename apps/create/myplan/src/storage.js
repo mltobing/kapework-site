@@ -14,6 +14,41 @@ const JOURNAL_PREFIX = 'kapework-myplan-pending-v1:';
 // Legacy drafts predate contentRevision. Their complete content is a collision-
 // free fallback, stable when only the acknowledged cloud version changes.
 const rowRevision = row => row ? row.contentRevision || `legacy:${JSON.stringify([row.schedule, row.deleted])}` : null;
+// Content identity ignoring generated identifiers: an identical routine is
+// already "in" an account even when its schedule and step IDs differ.
+const contentKey = schedule => JSON.stringify([schedule.title,
+  schedule.steps.map(({ label, caption, picture }) => [label, caption, picture]), schedule.reward, schedule.print]);
+// A guest draft is offered to an account until that account has received it.
+const claimable = (row, owner) => Boolean(row && !row.deleted && !Object.hasOwn(row.claimedBy || {}, owner));
+
+// Every sync failure has a kind. Only a routine that the server definitively
+// refuses, that refers to a picture which exists nowhere, or that was saved by a
+// newer My Plan is set aside so the other routines can still sync. Account,
+// sign-in, connection and unexpected problems stop the whole run, as before.
+// Nothing is deleted either way: a set-aside routine stays saved on the device.
+const ROW_LEVEL_FAILURES = new Set(['rejected', 'missing', 'unreadable']);
+const syncError = (message, kind, httpStatus = 0) => Object.assign(new Error(message), { syncKind: kind, httpStatus });
+function httpStatusOf(error, status) {
+  for (const value of [status, error?.status, error?.statusCode]) {
+    const number = Number(value);
+    if (Number.isInteger(number) && number > 0) return number;
+  }
+  return 0;
+}
+/** account | auth | network | rejected | missing | unreadable | unknown */
+export function classifySyncError(error, status) {
+  if (error?.syncKind) return error.syncKind;
+  const http = httpStatusOf(error, status), storageCode = Number(error?.statusCode) || 0;
+  const code = String(error?.code ?? '');
+  if ([401, 403].includes(http) || [401, 403].includes(storageCode) || code === '42501' || /^PGRST30\d$/.test(code)) return 'auth';
+  if (code === '22023') return 'rejected';
+  if (http === 408 || http === 429 || http >= 500) return 'network';
+  if (http >= 400) return 'rejected';
+  if (status === 0 || /fetch|network|abort|timeout|offline/i.test(`${error?.name} ${error?.message}`)) return 'network';
+  return 'unknown';
+}
+const isNotFound = error => httpStatusOf(error) === 404 || Number(error?.statusCode) === 404
+  || /not.?found/i.test(String(error?.message || ''));
 
 async function boundedFetch(input, options = {}) {
   const controller = new AbortController();
@@ -103,13 +138,13 @@ function blobBase64(blob) {
  * Save resolves after IndexedDB commits; cloud completion is reported separately.
  */
 export function createStore({ onChange = () => {}, onStatus = () => {}, onConflict = () => {},
-  onAuth = () => {}, client: suppliedClient, dataClientFactory } = {}) {
+  onAuth = () => {}, onDiagnostic = () => {}, client: suppliedClient, dataClientFactory } = {}) {
   let db, client = suppliedClient, session = null, scope = 'guest';
   let accountEpoch = 0, makeDataClient = dataClientFactory;
   let cache = new Map(), writes = Promise.resolve(), syncing = null, syncTimer;
   let authSubscription, channel, destroyed = false, initialized = false, localError = false;
   let latestStatus = { state: 'local', message: 'Saved on this device' };
-  let pendingLocalWrites = 0;
+  let pendingLocalWrites = 0, syncProblem = null;
   const journalTab = uuid();
   let journalSequence = 0;
   const editorStates = new Map(), implicitEditors = new Map();
@@ -117,11 +152,23 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
   const configured = Boolean(suppliedClient || (config.supabaseUrl && config.supabaseAnonKey));
 
   const status = (state, message) => { latestStatus = { state, message }; onStatus(latestStatus); };
+  // Content-free codes only (never text, titles, IDs or raw service errors).
+  const diagnose = (code, detail = {}) => { try { onDiagnostic(code, detail); } catch { /* Never affects saving. */ } };
+  const waitingStatus = () => {
+    const count = syncProblem?.count || 0;
+    if (syncProblem?.kind === 'rejected') return ['error', `Saved on this device—${count === 1 ? 'one schedule' : `${count} schedules`} could not sync. ${count === 1 ? 'It stays' : 'They stay'} safe here; export a backup to keep a copy.`];
+    if (syncProblem?.kind === 'auth') return ['error', 'Saved on this device—waiting to sync. Sign in again to continue.'];
+    if (syncProblem?.kind === 'network') return ['local', 'Saved on this device—waiting to sync. Check your connection.'];
+    if (syncProblem) return ['local', 'Saved on this device—waiting to sync. Check your connection or sign in again.'];
+    return ['local', 'Saved on this device—waiting to sync'];
+  };
   const reportLocal = () => {
     if (localError) return;
     if (pendingLocalWrites) status('saving', 'Saving…');
     else if (!session) status('local', 'Saved on this device');
-    else if ([...cache.values()].some(row => row.dirty)) status('local', 'Saved on this device—waiting to sync');
+    else if ([...cache.values()].some(row => row.dirty)) status(...waitingStatus());
+    else if (syncProblem?.kind === 'auth') status('error', 'Saved. Sign in again to get changes from your other devices.');
+    else if (syncProblem?.kind === 'newer') status('local', 'Saved. Reload My Plan to open the latest version of every schedule.');
     else status('saved', 'Saved');
   };
   const read = (store, id, owner = scope) => transact(db, store, 'readonly', s => s.get(key(owner, id)));
@@ -150,13 +197,13 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     if (session && client && !destroyed) syncTimer = setTimeout(() => { sync().catch(() => {}); }, 700);
   };
   const requireAuth = owner => {
-    if (!session || session.user.id !== owner) throw new Error('Sign in again to sync. Your edits are saved on this device.');
+    if (!session || session.user.id !== owner) throw syncError('Sign in again to sync. Your edits are saved on this device.', 'auth');
   };
   const captureContext = () => ({ owner: scope, epoch: accountEpoch });
   const requireContext = context => {
     if (scope !== context.owner || accountEpoch !== context.epoch
       || (session?.user?.id || 'guest') !== context.owner) {
-      throw new Error('The account changed. Reopen the schedule in its original account and try again.');
+      throw syncError('The account changed. Reopen the schedule in its original account and try again.', 'account');
     }
   };
   function dataClient(context) {
@@ -324,7 +371,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     if (scope !== nextScope) {
       await writes;
       if (epoch !== accountEpoch) return;
-      scope = nextScope;
+      scope = nextScope; syncProblem = null;
       await recoverJournals(scope);
       if (epoch !== accountEpoch) return;
       await loadScope();
@@ -448,6 +495,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
       } catch (error) {
         localError = true;
         status('error', 'Not saved: device storage is unavailable. Export a backup before leaving.');
+        diagnose('local.save_failed');
         throw error;
       } finally {
         pendingLocalWrites--;
@@ -549,7 +597,8 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
         // A schedule loaded from the server already refers to an uploaded photo.
         const { error } = await transport.storage.from(BUCKET).download(`${owner}/assets/${id}.jpg`);
         requireContext(context);
-        if (error) throw new Error('A picture is missing. Keep this device open and try syncing again.');
+        if (error) throw syncError('A picture is missing. Keep this device open and try syncing again.',
+          isNotFound(error) ? 'missing' : classifySyncError(error), httpStatusOf(error));
         continue;
       }
       if (asset.uploaded) continue;
@@ -557,14 +606,19 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
       const { error } = await transport.storage.from(BUCKET).upload(path, asset.blob, { contentType: 'image/jpeg', upsert: false });
       requireContext(context);
       // Immutable IDs make a repeated successful upload safe after an interruption.
-      if (error && String(error.statusCode || error.status) !== '409' && error.error !== 'Duplicate') throw error;
+      if (error && String(error.statusCode || error.status) !== '409' && error.error !== 'Duplicate') {
+        throw syncError('A picture could not be uploaded.', classifySyncError(error), httpStatusOf(error));
+      }
       await write('photos', { ...asset, uploaded: true });
     }
   }
 
   function remoteRecord(remote, owner) {
+    let schedule;
+    try { schedule = validateSchedule(remote.document); }
+    catch { throw syncError('A schedule was saved by a newer version of My Plan. Reload to open it.', 'unreadable'); }
     return { key: key(owner, remote.id), scope: owner, id: remote.id,
-      schedule: validateSchedule(remote.document), version: remote.version,
+      schedule, version: remote.version,
       dirty: false, deleted: remote.deleted, localSeq: 0, contentRevision: uuid(), updatedAt: remote.updated_at };
   }
 
@@ -614,6 +668,32 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     });
   }
 
+  async function pushRow(local, context, transport) {
+    const owner = context.owner;
+    if (!local.deleted) await uploadPictures(local.schedule, context, transport);
+    requireContext(context);
+    const { data, error, status: httpStatus } = await transport.rpc('myplan_save_schedule', {
+      p_id: local.id, p_base_version: local.version, p_document: local.schedule, p_deleted: local.deleted,
+    });
+    requireContext(context);
+    if (error || !data) {
+      throw syncError('Sync unavailable', classifySyncError(error, httpStatus), httpStatusOf(error, httpStatus));
+    }
+    if (data.status === 'conflict') { await preserveConflict(local, data.row, owner); return; }
+    if (data.status !== 'saved' || !data.row) throw syncError('Unexpected save response', 'unknown');
+    await enqueue(async () => {
+      const row = await changeRow(local.id, owner, (latest, rows) => {
+        if (!latest || latest.version > data.row.version
+          || (latest.version === data.row.version && !latest.dirty)) return latest;
+        const sameContent = rowRevision(latest) === rowRevision(local);
+        const updated = { ...latest, version: data.row.version, dirty: !sameContent,
+          updatedAt: sameContent ? data.row.updated_at : latest.updatedAt };
+        rows.put(updated); return updated;
+      });
+      if (row && scope === owner) cache.set(row.id, row);
+    });
+  }
+
   async function synchronize(context) {
     const owner = context.owner;
     await writes;
@@ -622,51 +702,56 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     const pending = (await readScope('schedules', owner)).filter(row => row.dirty);
     requireContext(context);
     if (pending.length) status('saving', 'Saving…');
+    // Routine ID -> the content revision that could not sync in this run.
+    const setAside = new Map();
+    let newer = 0;
     for (const local of pending) {
       requireContext(context);
-      if (!local.deleted) await uploadPictures(local.schedule, context, transport);
-      requireContext(context);
-      const { data, error } = await transport.rpc('myplan_save_schedule', {
-        p_id: local.id, p_base_version: local.version, p_document: local.schedule, p_deleted: local.deleted,
-      });
-      requireContext(context);
-      if (error || !data) throw error || new Error('Sync unavailable');
-      if (data.status === 'conflict') { await preserveConflict(local, data.row, owner); continue; }
-      if (data.status !== 'saved' || !data.row) throw new Error('Unexpected save response');
-      await enqueue(async () => {
-        const row = await changeRow(local.id, owner, (latest, rows) => {
-          if (!latest || latest.version > data.row.version
-            || (latest.version === data.row.version && !latest.dirty)) return latest;
-          const sameContent = rowRevision(latest) === rowRevision(local);
-          const updated = { ...latest, version: data.row.version, dirty: !sameContent,
-            updatedAt: sameContent ? data.row.updated_at : latest.updatedAt };
-          rows.put(updated); return updated;
-        });
-        if (row && scope === owner) cache.set(row.id, row);
-      });
+      try { await pushRow(local, context, transport); }
+      catch (error) {
+        const kind = classifySyncError(error);
+        if (!ROW_LEVEL_FAILURES.has(kind)) throw error;
+        // This routine stays saved (and unsynced) on the device; the rest continue.
+        setAside.set(local.id, rowRevision(local));
+        diagnose(`sync.${kind}`, { status: error.httpStatus || 0 });
+      }
     }
     requireContext(context);
-    const { data: remoteRows, error } = await transport.from('myplan_schedules')
+    const { data: remoteRows, error, status: httpStatus } = await transport.from('myplan_schedules')
       .select('id,document,version,deleted,updated_at').eq('owner_id', owner);
     requireContext(context);
-    if (error) throw error;
+    if (error) throw syncError('Sync unavailable', classifySyncError(error, httpStatus), httpStatusOf(error, httpStatus));
     for (const remote of remoteRows || []) {
-      await enqueue(async () => {
-        const row = await changeRow(remote.id, owner, (local, rows) => {
-          if (local?.dirty || (local && local.version >= remote.version)) return null;
-          const incoming = remoteRecord(remote, owner);
-          rows.put(incoming); return incoming;
-        });
+      const unreadable = await enqueue(async () => {
+        let row;
+        try {
+          row = await changeRow(remote.id, owner, (local, rows) => {
+            if (local?.dirty || (local && local.version >= remote.version)) return null;
+            const incoming = remoteRecord(remote, owner);
+            rows.put(incoming); return incoming;
+          });
+        } catch (failure) {
+          // Keep this device's copy unchanged; the others still refresh.
+          if (failure?.syncKind === 'unreadable') return true;
+          throw failure;
+        }
         if (row && scope === owner) {
           cache.set(row.id, row);
           onChange({ type: 'refresh', id: row.id, schedule: row.deleted ? null : clone(row.schedule) });
         }
+        return false;
       });
+      if (unreadable) newer++;
     }
+    if (newer) diagnose('sync.newer_document', { count: newer });
     if (scope === owner) {
+      syncProblem = setAside.size ? { kind: 'rejected', count: setAside.size }
+        : newer ? { kind: 'newer', count: newer } : null;
       reportLocal();
       channel?.postMessage({ scope, type: 'changed' });
-      if ([...cache.values()].some(row => row.dirty)) scheduleSync();
+      // Retry soon only for edits made during this run, never in a tight loop
+      // for a routine the server has just refused.
+      if ([...cache.values()].some(row => row.dirty && setAside.get(row.id) !== rowRevision(row))) scheduleSync();
     }
   }
 
@@ -676,8 +761,11 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     if (!client || !session || globalThis.navigator?.onLine === false) { reportLocal(); return; }
     const owner = session.user.id;
     const context = captureContext();
-    syncing = synchronize(context).catch(() => {
-      if (owner === scope) status('local', 'Saved on this device—waiting to sync. Check your connection or sign in again.');
+    syncing = synchronize(context).catch(error => {
+      const kind = classifySyncError(error);
+      if (kind === 'account') return; // The new account runs its own sync.
+      if (owner === scope) { syncProblem = { kind }; reportLocal(); }
+      if (kind === 'auth' || kind === 'unknown') diagnose(`sync.${kind}`, { status: error?.httpStatus || httpStatusOf(error) });
     }).finally(() => {
       syncing = null;
       // A sign-in that joined an old account's in-flight sync still needs its
@@ -718,30 +806,98 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     await setSession(null);
   }
 
+  // Add one guest draft to an account. The account copy, its pictures and the
+  // guest row's "added to this account" mark commit in ONE IndexedDB
+  // transaction, so a repeated claim, a second tab or a crash between steps can
+  // never add the same draft twice. Nothing is deleted from this device: the
+  // guest row stays readable after sign-out. Editing it again writes a fresh row
+  // without the mark, so changed content becomes claimable again.
+  function claimRow(id, owner) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['schedules', 'photos'], 'readwrite');
+      const schedules = tx.objectStore('schedules'), photos = tx.objectStore('photos');
+      const guestRequest = schedules.get(key('guest', id));
+      const accountRequest = schedules.index('scope').getAll(owner);
+      let outcome = { type: 'unchanged' }, failure;
+      const fail = error => { failure = error; try { tx.abort(); } catch { /* Already finished. */ } };
+      accountRequest.onsuccess = () => {
+        try {
+          const guest = guestRequest.result;
+          if (!claimable(guest, owner)) return;
+          const mark = copyId => schedules.put({ ...guest, claimedBy: { ...guest.claimedBy, [owner]: copyId } });
+          // Identical content already in the account (including copies made by
+          // the earlier copy-only claim) is recognised instead of duplicated.
+          const fingerprint = contentKey(guest.schedule);
+          const existing = accountRequest.result.find(row => !row.deleted && contentKey(row.schedule) === fingerprint);
+          if (existing) { mark(existing.id); outcome = { type: 'present' }; return; }
+          let schedule;
+          try { schedule = duplicateSchedule(guest.schedule); } catch { outcome = { type: 'unreadable' }; return; }
+          schedule.title = guest.schedule.title;
+          const ids = assetIds(schedule), pictures = new Map();
+          const finish = () => {
+            try {
+              if ([...pictures.values()].some(p => !p.guest && !p.account)) { outcome = { type: 'missing-picture' }; return; }
+              for (const [assetId, p] of pictures) {
+                // Never downgrade an account picture already marked as uploaded.
+                if (!p.account) photos.put({ ...p.guest, key: key(owner, assetId), scope: owner, uploaded: false });
+              }
+              const row = { key: key(owner, schedule.id), scope: owner, id: schedule.id, schedule,
+                version: 0, dirty: true, deleted: false, localSeq: 1, contentRevision: uuid(),
+                updatedAt: new Date().toISOString() };
+              schedules.put(row); mark(row.id); outcome = { type: 'added', row };
+            } catch (error) { fail(error); }
+          };
+          if (!ids.length) { finish(); return; }
+          let remaining = ids.length;
+          for (const assetId of ids) {
+            const guestPhoto = photos.get(key('guest', assetId)), accountPhoto = photos.get(key(owner, assetId));
+            accountPhoto.onsuccess = () => {
+              pictures.set(assetId, { guest: guestPhoto.result, account: accountPhoto.result });
+              if (--remaining === 0) finish();
+            };
+          }
+        } catch (error) { fail(error); }
+      };
+      tx.oncomplete = () => resolve(outcome);
+      tx.onerror = tx.onabort = () => reject(failure || new Error('The drafts could not be added. They are still saved on this device.'));
+    });
+  }
+
+  /** Resolves {added, alreadyInAccount, missingPictures, unreadable}; never removes a guest draft. */
   async function claimGuestDrafts() {
     if (!session) throw new Error('Sign in before saving device drafts to your account.');
     const context = captureContext(); requireContext(context);
     const owner = context.owner;
-    const guestRows = (await readScope('schedules', 'guest')).filter(row => !row.deleted);
+    const candidates = (await readScope('schedules', 'guest')).filter(row => claimable(row, owner));
     requireContext(context);
-    for (const row of guestRows) {
+    const result = { added: 0, alreadyInAccount: 0, missingPictures: 0, unreadable: 0 };
+    for (const candidate of candidates) {
       requireContext(context);
-      const schedule = duplicateSchedule(row.schedule);
-      schedule.title = row.schedule.title;
-      for (const id of assetIds(schedule)) {
-        const asset = await read('photos', id, 'guest');
-        requireContext(context);
-        if (!asset) throw new Error('A device draft picture is missing. Export the original draft before continuing.');
-        await enqueue(() => {
-          requireContext(context);
-          return write('photos', { ...asset, key: key(owner, id), scope: owner, uploaded: false });
-        });
-      }
+      const outcome = await enqueue(() => { requireContext(context); return claimRow(candidate.id, owner); });
       requireContext(context);
-      await save(schedule);
-      requireContext(context);
+      if (outcome.type === 'added') {
+        result.added++;
+        if (scope === owner) { cache.set(outcome.row.id, outcome.row); emit({ type: 'saved', id: outcome.row.id }); }
+      } else if (outcome.type === 'present') result.alreadyInAccount++;
+      else if (outcome.type === 'missing-picture') result.missingPictures++;
+      else if (outcome.type === 'unreadable') result.unreadable++;
     }
-    return guestRows.length;
+    if (result.missingPictures || result.unreadable) {
+      diagnose('claim.not_added', { count: result.missingPictures + result.unreadable });
+    }
+    if (scope === owner) reportLocal();
+    if (result.added) scheduleSync();
+    return result;
+  }
+
+  async function hasGuestDrafts() {
+    const owner = session?.user?.id;
+    const rows = await readScope('schedules', 'guest');
+    if (!owner) return rows.some(row => !row.deleted);
+    // Best effort from this account's loaded rows; claiming re-checks atomically.
+    const inAccount = new Set([...cache.values()].filter(row => !row.deleted && row.scope === owner)
+      .map(row => contentKey(row.schedule)));
+    return rows.some(row => claimable(row, owner) && !inAccount.has(contentKey(row.schedule)));
   }
 
   async function exportBackup(value) {
@@ -812,8 +968,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
   const api = { init, list, get, beginEdit, save, remove, duplicate, putPhoto, getPhoto, sync,
     flushLocal: async () => { await writes; },
     flush: async () => { await writes; await sync(); await writes; },
-    signIn, sendMagicLink, signOut, claimGuestDrafts,
-    hasGuestDrafts: async () => (await readScope('schedules', 'guest')).some(row => !row.deleted),
+    signIn, sendMagicLink, signOut, claimGuestDrafts, hasGuestDrafts,
     getSession: () => session ? { user: { id: session.user.id, email: session.user.email } } : null,
     getStatus: () => ({ ...latestStatus }), configured, exportBackup, importBackup, destroy };
   return api;

@@ -1,8 +1,9 @@
 import { createRoutine, createStep, LIMITS, validateSchedule, getStepIllustration, withPhoto, withIllustration, withoutPhoto } from './model.js';
 import { illustrations, illustrationSVG } from './illustrations.js';
 import { preparePhoto, cropPhoto, createCropSession } from './images.js';
-import { renderPreview, createPdf, inspectLayout } from './print.js';
+import { renderPreview, createPdf, inspectLayout, findUnsupportedCharacters } from './print.js';
 import { createStore } from './storage.js';
+import { createDiagnostics } from './diagnostics.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const esc = (value = '') => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -11,6 +12,7 @@ let current = null, screen = 'home', history = [], inputGroup = '', previewVersi
 let previewTimer, photoTarget, lastFocus, lastScroll = 0, modalCleanup = () => {}, libraryVersion = 0;
 let store, knownAccountId = null, accountRevision = 0, editorSession = null;
 const photoAssets=new Map();
+const reportProblem=createDiagnostics({context:()=>({signedIn:Boolean(store?.getSession())})});
 function resolvePhoto(id){
   const revision=accountRevision,key=revision+':'+id;
   if(!photoAssets.has(key)&&photoAssets.size>=32)photoAssets.delete(photoAssets.keys().next().value);
@@ -170,14 +172,13 @@ async function updatePreview() {
   if(!current || screen!=='editor')return;
   const version=++previewVersion, schedule=clone(current);
   const layout=inspectLayout(schedule);
-  const problems=layout.issues || [];
-  for(const el of [$('#layout-warning'),$('#editor-layout-warning')].filter(Boolean)) {
-    el.hidden=layout.ok;
-    el.innerHTML=layout.ok?'':`${problems.map(issue=>esc(typeof issue==='string'?issue:issue.message)).join('<br>')}<div>${schedule.print.paper==='letter'?'<button data-adjust-paper>Use 11 × 17</button>':''}<button data-adjust-labels>Review labels & steps</button></div>`;
-    $('[data-adjust-paper]',el)?.addEventListener('click',()=>edit(s=>{s.print.paper='tabloid';},{redraw:true}));
-    $('[data-adjust-labels]',el)?.addEventListener('click',()=>{if($('#preview-dialog').open)closePreview();$('#steps')?.scrollIntoView({behavior:'smooth',block:'start'});});
-  }
-  document.querySelectorAll('[data-export]').forEach(button=>{button.disabled=!layout.ok;});
+  renderWarnings(layout,schedule,[]);
+  // Tell the parent while typing, not at the last click, if the PDF font lacks
+  // a character (usually an emoji). Print still shows it via the device font.
+  let unsupported=[];
+  try{unsupported=await findUnsupportedCharacters(schedule);}catch{/* Font problems surface when making the PDF. */}
+  if(version!==previewVersion||current?.id!==schedule.id)return;
+  if(unsupported.length)renderWarnings(layout,schedule,unsupported);
   if($('#paper-description'))$('#paper-description').textContent=schedule.print.paper==='letter'?'US Letter · portrait':'11 × 17 in · portrait';
   try {
     const svg=await renderPreview(schedule,resolvePhoto);
@@ -185,6 +186,20 @@ async function updatePreview() {
     $('#live-preview')?.replaceChildren(svg);
     if($('#preview-dialog').open)$('#phone-preview').replaceChildren(svg.cloneNode(true));
   } catch(error) { if(version===previewVersion)showError(error,'The page preview could not load a picture. Your edits are saved; retry sync or replace the picture.'); }
+}
+const visibleCharacters=list=>list.filter(c=>!/[\p{Mn}\p{Cf}\uFE00-\uFE0F]/u.test(c)).join(' ');
+function renderWarnings(layout,schedule,unsupported) {
+  const problems=(layout.issues||[]).map(issue=>esc(typeof issue==='string'?issue:issue.message));
+  const shown=visibleCharacters(unsupported);
+  const characterNote=unsupported.length?`<p class="character-note">Download PDF can’t include ${shown?esc(shown):'a symbol in this routine'}: the print font doesn’t have ${unsupported.length===1?'it':'them'}. Print still works, or replace ${unsupported.length===1?'it':'them'} with words to make a PDF.</p>`:'';
+  for(const el of [$('#layout-warning'),$('#editor-layout-warning'),$('#dialog-layout-warning')].filter(Boolean)) {
+    const show=!layout.ok||unsupported.length>0;
+    el.hidden=!show;
+    el.innerHTML=!show?'':`${problems.join('<br>')}${layout.ok?'':`<div>${schedule.print.paper==='letter'?'<button data-adjust-paper>Use 11 × 17</button>':''}<button data-adjust-labels>Review labels & steps</button></div>`}${characterNote}`;
+    $('[data-adjust-paper]',el)?.addEventListener('click',()=>edit(s=>{s.print.paper='tabloid';},{redraw:true}));
+    $('[data-adjust-labels]',el)?.addEventListener('click',()=>{if($('#preview-dialog').open)closePreview();$('#steps')?.scrollIntoView({behavior:'smooth',block:'start'});});
+  }
+  document.querySelectorAll('[data-export]').forEach(button=>{button.disabled=!layout.ok||(button.dataset.export==='pdf'&&unsupported.length>0);});
 }
 function showPreview() {
   lastScroll=window.scrollY;lastFocus=document.activeElement;
@@ -220,8 +235,12 @@ async function output(kind,button) {
       const wasPreview=$('#preview-dialog').open;if(wasPreview)closePreview();
       window.print();
     }
-  } catch(error) { showError(error,kind==='pdf'?'The PDF could not be created. Your schedule is safe. Please retry.':'Printing could not start. Try Download PDF instead.'); }
-  finally { button.disabled=false;button.textContent=label; }
+  } catch(error) {
+    // An unsupported character is an expected, explained outcome, not a fault.
+    if(kind==='pdf'&&!error?.userMessage)reportProblem('pdf.failed');
+    showError(error,kind==='pdf'?'The PDF could not be created. Your schedule is safe. Please retry.':'Printing could not start. Try Download PDF instead.');
+  }
+  finally { button.disabled=false;button.textContent=label;queuePreview(); }
 }
 
 function openModal(title,html) {
@@ -298,13 +317,26 @@ function renderLibrary() {
   schedules.forEach(async schedule=>{try{const svg=await renderPreview(schedule,resolvePhoto);if(screen==='library'&&version===libraryVersion)app.querySelector(`[data-thumb="${schedule.id}"]`)?.replaceChildren(svg);}catch{/* Missing photo is surfaced when the schedule opens. */}});
   window.scrollTo(0,0);
 }
+function claimSummary({added,alreadyInAccount}) {
+  if(added)return `${added===1?'One device draft':`${added} device drafts`} added to your account.`;
+  if(alreadyInAccount)return 'These device drafts are already in your account.';
+  return 'There were no device drafts left to add.';
+}
 async function showAccount() {
   const revision=accountRevision;
   const session=store.getSession();
   if(session){
     const guest=await store.hasGuestDrafts();if(revision!==accountRevision)return;
     openModal('Your private account',`<p class="dialog-copy">Signed in as ${esc(session.user.email || 'your account')}. Only this account can access its saved routines and photos.</p>${guest?'<p class="dialog-copy">There are schedules made on this device before sign-in. Add them to this account only if they belong to you.</p><button class="secondary" id="claim-drafts">Add this device’s drafts to my account</button>':''}<p class="account-note">A browser on another device will ask you to sign in here too. My Plan does not automatically use a Ma session.</p><div class="dialog-actions"><button class="secondary" id="sync-now">Sync now</button><button class="primary" id="sign-out">Sign out</button></div>`);
-    $('#claim-drafts')?.addEventListener('click',async()=>{try{await store.claimGuestDrafts();closeModal();renderLibrary();toast('Device drafts added to your account.');}catch(error){showError(error,'The drafts could not be added. They are still saved on this device.');}});
+    $('#claim-drafts')?.addEventListener('click',async()=>{
+      const button=$('#claim-drafts');button.disabled=true;
+      try{
+        const result=await store.claimGuestDrafts();if(revision!==accountRevision)return;
+        closeModal();renderLibrary();toast(claimSummary(result));
+        const left=result.missingPictures+result.unreadable;
+        if(left)notice(`${left===1?'One device draft':`${left} device drafts`} could not be added because a picture is missing or unreadable. ${left===1?'It is':'They are'} still saved on this device.`);
+      }catch(error){button.disabled=false;showError(error,'The drafts could not be added. They are still saved on this device.');}
+    });
     $('#sync-now').onclick=async()=>{await store.sync();closeModal();};
     $('#sign-out').onclick=async()=>{try{await store.signOut();closeModal();current=null;renderHome();notice('Signed out. Account drafts remain on this device for your next sign-in.');}catch(error){showError(error,'Sign-out did not finish. Please retry.');}};
     return;
@@ -376,6 +408,7 @@ async function boot() {
     onAuth(session){const nextId=session?.user?.id||null;headerAccount(session);if(knownAccountId!==nextId){accountRevision++;photoAssets.clear();previewVersion++;libraryVersion++;current=null;editorSession=null;history=[];if(modal.open)closeModal();if($('#preview-dialog').open)closePreview();$('#phone-preview').replaceChildren();$('#print-surface')?.remove();if(screen!=='home')renderLibrary();}knownAccountId=nextId;},
     onChange: storageChanged,
     onConflict: storageConflict,
+    onDiagnostic: reportProblem,
   });
   try {
     await store.init();headerAccount(store.getSession());
@@ -384,6 +417,6 @@ async function boot() {
     let justSignedIn=false;try{justSignedIn=sessionStorage.getItem('kapework:auth:completed')==='1';sessionStorage.removeItem('kapework:auth:completed');}catch{}
     if(justSignedIn&&store.getSession()){renderLibrary();if(await store.hasGuestDrafts())await showAccount();}
     if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(()=>{});
-  }catch(error){app.innerHTML='<div class="empty-library"><h1>We couldn’t open device storage.</h1><p>Allow website storage, check free space, and reopen My Plan. Existing backups can be restored when storage is available.</p><button class="primary" id="reload">Try again</button></div>';$('#reload').onclick=()=>location.reload();showError(error,'Device saving is unavailable. Please check browser storage settings.');}
+  }catch(error){app.innerHTML='<div class="empty-library"><h1>We couldn’t open device storage.</h1><p>Allow website storage, check free space, and reopen My Plan. Existing backups can be restored when storage is available.</p><button class="primary" id="reload">Try again</button></div>';$('#reload').onclick=()=>location.reload();showError(error,'Device saving is unavailable. Please check browser storage settings.');reportProblem('local.open_failed');}
 }
 boot();
