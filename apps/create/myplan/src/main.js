@@ -309,8 +309,8 @@ async function exportBackup(){if(!current)return;const revision=accountRevision;
 $('#backup-input').onchange=async event=>{const file=event.target.files?.[0];event.target.value='';if(!file)return;const revision=accountRevision;try{const schedule=await store.importBackup(file);if(revision!==accountRevision)return;openSchedule(schedule);toast('Backup restored as a separate schedule.');}catch(error){showError(error,'This backup could not be restored. Your existing schedules are unchanged.');}};
 function renderLibrary() {
   screen='library';current=null;editorSession=null;previewVersion++;const version=++libraryVersion;const schedules=store.list();
-  app.innerHTML=`<section class="library"><div class="section-heading"><div><div class="eyebrow">Ready whenever you are</div><h1>My schedules</h1><p>Reopen, change a little, or make a fresh copy.</p></div><button class="primary" id="new-schedule">＋ New</button></div>${schedules.length?`<div class="library-grid">${schedules.map(schedule=>`<article class="schedule-card"><div class="schedule-thumb" data-open="${schedule.id}" role="button" tabindex="0" aria-label="Open ${esc(schedule.title)}"><div class="paper-wrap" data-thumb="${schedule.id}"></div></div><h3>${esc(schedule.title||'Untitled routine')}</h3><p>${schedule.steps.length} steps · ${schedule.print.paper==='letter'?'US Letter':'11 × 17'}</p><div class="schedule-card-actions"><button class="primary" data-open="${schedule.id}">Edit</button><button data-duplicate="${schedule.id}">Duplicate</button><button class="danger" data-delete="${schedule.id}">Delete</button></div></article>`).join('')}</div>`:`<div class="empty-library">${illustrationSVG('star')}<h2>Your little plans live here.</h2><p>Start with a routine, make it yours, and come back to it whenever you like.</p><button class="primary" id="first-schedule">Make a schedule</button></div>`}<div class="home-footer"><p>${store.getSession()?'Private to your account. Never posted to a family feed.':'Stored in this browser. Sign in to save across devices, or keep an editable backup.'}</p><button class="text-button" id="library-import">Restore a backup</button></div></section>`;
-  $('#new-schedule').onclick=renderHome;$('#first-schedule')?.addEventListener('click',renderHome);$('#library-import').onclick=()=>$('#backup-input').click();
+  app.innerHTML=`<section class="library"><div class="section-heading"><div><div class="eyebrow">Ready whenever you are</div><h1>My schedules</h1><p>Reopen, change a little, or make a fresh copy.</p></div><button class="primary" id="new-schedule">＋ New</button></div>${schedules.length?`<div class="library-grid">${schedules.map(schedule=>`<article class="schedule-card"><div class="schedule-thumb" data-open="${schedule.id}" role="button" tabindex="0" aria-label="Open ${esc(schedule.title)}"><div class="paper-wrap" data-thumb="${schedule.id}"></div></div><h3>${esc(schedule.title||'Untitled routine')}</h3><p>${schedule.steps.length} steps · ${schedule.print.paper==='letter'?'US Letter':'11 × 17'}</p><div class="schedule-card-actions"><button class="primary" data-open="${schedule.id}">Edit</button><button data-duplicate="${schedule.id}">Duplicate</button><button class="danger" data-delete="${schedule.id}">Delete</button></div></article>`).join('')}</div>`:`<div class="empty-library">${illustrationSVG('star')}<h2>Your little plans live here.</h2><p>Start with a routine, make it yours, and come back to it whenever you like.</p><button class="primary" id="first-schedule">Make a schedule</button></div>`}<div class="home-footer"><p>${store.getSession()?'Private to your account. Never posted to a family feed.':'Stored in this browser. Sign in to save across devices, or keep an editable backup.'}</p><div class="footer-actions"><button class="text-button" id="library-import">Restore a backup</button>${store.getSession()?'':'<button class="text-button" id="library-erase">Erase this device’s drafts</button>'}</div></div></section>`;
+  $('#new-schedule').onclick=renderHome;$('#first-schedule')?.addEventListener('click',renderHome);$('#library-import').onclick=()=>$('#backup-input').click();$('#library-erase')?.addEventListener('click',showErase);
   app.querySelectorAll('[data-open]').forEach(button=>{button.onclick=()=>openSchedule(store.get(button.dataset.open));if(button.tagName!=='BUTTON')button.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();button.click();}};});
   app.querySelectorAll('[data-duplicate]').forEach(button=>button.onclick=()=>duplicate(button.dataset.duplicate));
   app.querySelectorAll('[data-delete]').forEach(button=>button.onclick=()=>confirmDelete(button.dataset.delete));
@@ -322,12 +322,31 @@ function claimSummary({added,alreadyInAccount}) {
   if(alreadyInAccount)return 'These device drafts are already in your account.';
   return 'There were no device drafts left to add.';
 }
+const eraseConfirmed=input=>input.value.trim().toUpperCase()==='ERASE';
+function showErase() {
+  const signedIn=Boolean(store.getSession()),revision=accountRevision;
+  openModal(signedIn?'Erase all My Plan data?':'Erase this device’s drafts?',`<p class="dialog-copy">${signedIn?'This deletes every routine and photo in this account: in the cloud, on this device, and on your other devices when they next sync. Your Kapework account stays. Drafts made on this device before you signed in are not affected.':'This deletes every routine and photo saved in this browser without an account. Routines already added to an account are not affected.'}</p><p class="dialog-copy">This cannot be undone. Export an editable backup of anything you want to keep first.</p><label class="field">Type ERASE to confirm<input id="erase-confirm" autocomplete="off" autocapitalize="characters" spellcheck="false"></label><div class="dialog-actions"><button class="secondary" data-close>Keep everything</button><button class="danger" id="confirm-erase" disabled>Erase everything</button></div><div id="erase-message" class="dialog-message" role="status" hidden></div>`);
+  const input=$('#erase-confirm'),button=$('#confirm-erase');
+  input.oninput=()=>{button.disabled=!eraseConfirmed(input);};
+  button.onclick=async()=>{
+    button.disabled=true;button.textContent='Erasing…';
+    try{
+      const result=await store.eraseAll();if(revision!==accountRevision)return;
+      current=null;editorSession=null;history=[];photoAssets.clear();rememberCurrent();closeModal();renderLibrary();
+      if(result.photosPending)notice('Your routines were erased. Some photos could not be removed yet; My Plan will finish removing them after the next sync.');
+      else toast(signedIn?'All My Plan data in this account has been erased.':'This device’s drafts have been erased.');
+    }catch(error){
+      button.textContent='Erase everything';button.disabled=!eraseConfirmed(input);
+      const message=$('#erase-message');if(message){message.hidden=false;message.textContent=errorMessage(error,'The erase did not finish. Please try again.');}
+    }
+  };
+}
 async function showAccount() {
   const revision=accountRevision;
   const session=store.getSession();
   if(session){
     const guest=await store.hasGuestDrafts();if(revision!==accountRevision)return;
-    openModal('Your private account',`<p class="dialog-copy">Signed in as ${esc(session.user.email || 'your account')}. Only this account can access its saved routines and photos.</p>${guest?'<p class="dialog-copy">There are schedules made on this device before sign-in. Add them to this account only if they belong to you.</p><button class="secondary" id="claim-drafts">Add this device’s drafts to my account</button>':''}<p class="account-note">A browser on another device will ask you to sign in here too. My Plan does not automatically use a Ma session.</p><div class="dialog-actions"><button class="secondary" id="sync-now">Sync now</button><button class="primary" id="sign-out">Sign out</button></div>`);
+    openModal('Your private account',`<p class="dialog-copy">Signed in as ${esc(session.user.email || 'your account')}. Only this account can access its saved routines and photos.</p>${guest?'<p class="dialog-copy">There are schedules made on this device before sign-in. Add them to this account only if they belong to you.</p><button class="secondary" id="claim-drafts">Add this device’s drafts to my account</button>':''}<p class="account-note">A browser on another device will ask you to sign in here too. My Plan does not automatically use a Ma session.</p><p class="account-note"><button class="text-button" id="erase-account">Erase all My Plan data…</button></p><div class="dialog-actions"><button class="secondary" id="sync-now">Sync now</button><button class="primary" id="sign-out">Sign out</button></div>`);
     $('#claim-drafts')?.addEventListener('click',async()=>{
       const button=$('#claim-drafts');button.disabled=true;
       try{
@@ -338,6 +357,7 @@ async function showAccount() {
       }catch(error){button.disabled=false;showError(error,'The drafts could not be added. They are still saved on this device.');}
     });
     $('#sync-now').onclick=async()=>{await store.sync();closeModal();};
+    $('#erase-account').onclick=showErase;
     $('#sign-out').onclick=async()=>{try{await store.signOut();closeModal();current=null;renderHome();notice('Signed out. Account drafts remain on this device for your next sign-in.');}catch(error){showError(error,'Sign-out did not finish. Please retry.');}};
     return;
   }

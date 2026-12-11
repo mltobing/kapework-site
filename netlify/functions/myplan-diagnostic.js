@@ -24,7 +24,7 @@ const ALLOWED_ORIGIN_RE = /^https:\/\/([\w-]+\.)?kapework\.com$|^http:\/\/(local
 const CODES = new Set([
   'local.open_failed', 'local.save_failed',
   'sync.auth', 'sync.unknown', 'sync.rejected', 'sync.missing', 'sync.unreadable', 'sync.newer_document',
-  'claim.not_added', 'pdf.failed',
+  'claim.not_added', 'pdf.failed', 'cleanup.failed', 'erase.failed',
 ]);
 const FIELDS = ['code', 'version', 'status', 'count', 'online', 'signedIn'];
 
