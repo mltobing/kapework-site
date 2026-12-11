@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { IDBFactory } from 'fake-indexeddb';
+import { listAndRemove } from './fake-storage.mjs';
 import { createStore } from '../src/storage.js';
 import { createRoutine } from '../src/model.js';
 
@@ -50,6 +51,7 @@ function backend() {
             db.photos.set(path, blob); return { error: null };
           },
           download: async path => ({ data: db.photos.get(path), error: db.photos.has(path) ? null : { status: 404 } }),
+          ...listAndRemove(db.photos),
         };
       } },
       rpc: async (name, args) => {
@@ -89,7 +91,9 @@ function pinnedFactory(cloud) { return (_url,_key,options) => {
   return {rpc:async(...args)=>(await bound).rpc(...args),
     from:table=>({select:columns=>({eq:async(...args)=>(await bound).from(table).select(columns).eq(...args)})}),
     storage:{from:bucket=>({upload:async(...args)=>(await bound).storage.from(bucket).upload(...args),
-      download:async(...args)=>(await bound).storage.from(bucket).download(...args)})}};
+      download:async(...args)=>(await bound).storage.from(bucket).download(...args),
+      list:async(...args)=>(await bound).storage.from(bucket).list(...args),
+      remove:async(...args)=>(await bound).storage.from(bucket).remove(...args)})}};
 }; }
 
 test('RPC keeps captured account token even before the auth change event arrives', async t => {
