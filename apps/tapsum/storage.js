@@ -17,8 +17,10 @@ export function saveBestScore(score) {
   localStorage.setItem(STORAGE.BEST_SCORE, String(score));
 }
 
+/** Local calendar date, so "today's best" resets at the player's midnight. */
 function todayStr() {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 export function getTodayBest() {

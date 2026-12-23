@@ -113,7 +113,8 @@ function chainSpeak(list){ // speak items sequentially
   return list.reduce((p,seg)=>p.then(()=>say(seg.text, seg)), Promise.resolve());
 }
 function lcg(seed){let s=seed>>>0;return()=>((s=(s*1664525+1013904223)>>>0)/4294967296);}
-function dailySeed(){return Number(new Date().toISOString().slice(0,10).replace(/-/g,''));}
+// YYYYMMDD from the local calendar date, so the daily deck changes at the player's midnight.
+function dailySeed(){const d=new Date();return d.getFullYear()*10000+(d.getMonth()+1)*100+d.getDate();}
 function rngPick(arr, n, rand=Math.random){ const o=[...arr]; const out=[];
   while(o.length && out.length<n){ out.push(o.splice(Math.floor(rand()*o.length),1)[0]); } return out; }
 function who(){ return localStorage.getItem('kw_profile')||'Guest'; }
