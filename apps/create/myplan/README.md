@@ -83,7 +83,17 @@ Deletion removes the schedule from the library, clears its cloud document conten
 
 My Plan logs nothing containing private content. To make silent failures visible to the owner, `src/diagnostics.js` sends one of a fixed list of codes (for example `sync.rejected`, `local.save_failed`, `pdf.failed`) with only the app version, an HTTP status number, a small count and two booleans (online, signed in). Each code is sent at most once per page load, by `sendBeacon` to the same-origin Netlify function `myplan-diagnostic`. The function accepts exactly those fields, refuses anything else (including any text), allows only Kapework origins or same-origin beacons, rate-limits per address, reduces the user agent to a platform family, and inserts into `app_errors` with `source = 'myplan'`. Connection failures and account switches are expected and are not reported. A test keeps the browser and server code lists identical.
 
-**Prerequisite:** `app_errors` comes from `supabase-migrations/002_app_errors.sql`. On 10 December 2026 that table did not exist in the production project, so these reports (and every existing `logError` call in Netlify Functions) are dropped until migration 002 is applied. The function returns 503 and logs only the database error code in that case; the app is unaffected.
+**Storage:** `app_errors` comes from `supabase-migrations/002_app_errors.sql`, applied to the production project on 10 December 2026. Before then the table did not exist, so these reports and every `logError` call in Netlify Functions were dropped. Row-level security is on with no policies: browsers using the public or signed-in keys can neither read nor insert, and only server functions using the service-role key can write. Any other environment (local or staging) needs the same migration. Without the table the function returns 503 and logs only the database error code; the app is unaffected.
+
+To review reports, run this in the Supabase SQL editor:
+
+```sql
+select message as code, detail, created_at
+from app_errors
+where source = 'myplan'
+order by created_at desc
+limit 50;
+```
 
 ## Print behaviour
 
