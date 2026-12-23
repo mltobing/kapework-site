@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { IDBFactory } from 'fake-indexeddb';
+import { listAndRemove } from './fake-storage.mjs';
 import { createStore } from '../src/storage.js';
 import { createRoutine } from '../src/model.js';
 
@@ -57,6 +58,7 @@ function backend() {
             db.photos.set(path, blob); return { error: null };
           },
           download: async path => ({ data: db.photos.get(path), error: db.photos.has(path) ? null : { status: 404 } }),
+          ...listAndRemove(db.photos),
         };
       } },
       rpc: async (name, args) => {

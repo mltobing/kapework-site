@@ -11,6 +11,26 @@ const key = (scope, id) => `${scope}:${id}`;
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_BACKUP_BYTES = 80 * 1024 * 1024;
 const JOURNAL_PREFIX = 'kapework-myplan-pending-v1:';
+// Photo cleanup. A cloud photo is named `<owner>/assets/<uuid>.jpg`.
+const ASSET_NAME = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jpg$/i;
+const ANY_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+// The background sweep leaves photos younger than this alone: another device
+// may have uploaded one a moment before saving the routine that uses it, and a
+// photo chosen in the crop dialog exists before the routine refers to it.
+const SWEEP_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+const LIST_PAGE = 1000;
+const REMOVE_BATCH = 100;
+// Every open My Plan page holds one Web Lock with this prefix, so a page can
+// tell whether another tab (whose Undo history this page cannot see) is open.
+const TAB_LOCK_PREFIX = `${DB_NAME}:tab:`;
+/**
+ * Every identifier a stored cloud document could use as a photo, whatever its
+ * format version: any UUID anywhere in it. Over-inclusive on purpose (schedule
+ * and step IDs are included too), so a document saved by a newer My Plan can
+ * never have its photos removed by this one.
+ */
+const referencedIds = document => new Set((JSON.stringify(document ?? null).match(ANY_UUID) || [])
+  .map(id => id.toLowerCase()));
 // Legacy drafts predate contentRevision. Their complete content is a collision-
 // free fallback, stable when only the acknowledged cloud version changes.
 const rowRevision = row => row ? row.contentRevision || `legacy:${JSON.stringify([row.schedule, row.deleted])}` : null;
@@ -47,8 +67,6 @@ export function classifySyncError(error, status) {
   if (status === 0 || /fetch|network|abort|timeout|offline/i.test(`${error?.name} ${error?.message}`)) return 'network';
   return 'unknown';
 }
-const isNotFound = error => httpStatusOf(error) === 404 || Number(error?.statusCode) === 404
-  || /not.?found/i.test(String(error?.message || ''));
 
 async function boundedFetch(input, options = {}) {
   const controller = new AbortController();
@@ -147,6 +165,14 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
   let pendingLocalWrites = 0, syncProblem = null;
   const journalTab = uuid();
   let journalSequence = 0;
+  // Photo cleanup state for the current account scope (reset on account change).
+  // pendingRelease: photos of routines deleted here or on another device, waiting
+  // for a clean sync. seenRefs: every photo referenced at any time since this
+  // page opened; the background sweep never removes these, so Undo keeps working.
+  let pendingRelease = new Set(), seenRefs = new Set(), sweptEpoch = -1, cleanupProblem = false;
+  let erasing = false, releaseTabLock = null;
+  const tabLockName = `${TAB_LOCK_PREFIX}${journalTab}`;
+  const noteRefs = schedule => { for (const id of assetIds(schedule)) seenRefs.add(id); };
   const editorStates = new Map(), implicitEditors = new Map();
   const config = globalThis.KapeworkConfig || {};
   const configured = Boolean(suppliedClient || (config.supabaseUrl && config.supabaseAnonKey));
@@ -169,6 +195,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     else if ([...cache.values()].some(row => row.dirty)) status(...waitingStatus());
     else if (syncProblem?.kind === 'auth') status('error', 'Saved. Sign in again to get changes from your other devices.');
     else if (syncProblem?.kind === 'newer') status('local', 'Saved. Reload My Plan to open the latest version of every schedule.');
+    else if (cleanupProblem) status('saved', 'Saved. Some deleted photos are still waiting to be removed; My Plan will try again.');
     else status('saved', 'Saved');
   };
   const read = (store, id, owner = scope) => transact(db, store, 'readonly', s => s.get(key(owner, id)));
@@ -194,7 +221,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
   const emit = event => { onChange(event); channel?.postMessage({ scope, type: 'changed' }); };
   const scheduleSync = () => {
     clearTimeout(syncTimer);
-    if (session && client && !destroyed) syncTimer = setTimeout(() => { sync().catch(() => {}); }, 700);
+    if (session && client && !destroyed && !erasing) syncTimer = setTimeout(() => { sync().catch(() => {}); }, 700);
   };
   const requireAuth = owner => {
     if (!session || session.user.id !== owner) throw syncError('Sign in again to sync. Your edits are saved on this device.', 'auth');
@@ -360,7 +387,10 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
   async function loadScope() {
     const owner = scope;
     const records = await readScope('schedules', owner);
-    if (owner === scope) cache = new Map(records.map(row => [row.id, row]));
+    if (owner === scope) {
+      cache = new Map(records.map(row => [row.id, row]));
+      for (const row of records) if (!row.deleted) noteRefs(row.schedule);
+    }
   }
 
   async function setSession(next) {
@@ -372,6 +402,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
       await writes;
       if (epoch !== accountEpoch) return;
       scope = nextScope; syncProblem = null;
+      pendingRelease = new Set(); seenRefs = new Set(); cleanupProblem = false;
       await recoverJournals(scope);
       if (epoch !== accountEpoch) return;
       await loadScope();
@@ -386,8 +417,15 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
   async function init() {
     db = await openDatabase();
     db.onversionchange = () => db.close();
+    try {
+      globalThis.navigator?.locks?.request?.(tabLockName, () => new Promise(resolve => { releaseTabLock = resolve; }))
+        ?.catch(() => {});
+    } catch { /* Without Web Locks, other tabs cannot be detected (see otherTabsOpen). */ }
     await recoverJournals(scope);
     await loadScope();
+    // Device drafts never reach the cloud, so their unused photos are cleared
+    // here, before this page can hold any Undo history.
+    await sweepGuestPhotos();
     if (configured) {
       try {
         if (!client) {
@@ -445,6 +483,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     if (!initialized) throw new Error('Saving is not ready yet. Please try again.');
     const schedule = validateSchedule(value);
     const editor = editorFor(schedule.id, editSession);
+    if (editor.owner === scope) noteRefs(schedule);
     const capturedTitleRedirects = editor.titleRedirects.length;
     const owner = editor.owner;
     pendingLocalWrites++;
@@ -512,15 +551,23 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     return enqueue(async () => {
       try {
         const target = editor.id;
+        let released = [];
         const result = await changeRow(target, owner, (old, rows) => {
           if (!old || old.deleted) return { removed: true, row: old };
           if (rowRevision(old) !== editor.revision) return { removed: false, row: old };
+          released = assetIds(old.schedule);
           const cleared = { id: target, title: '', steps: [], reward: null, print: old.schedule.print };
           const row = { ...old, schedule: cleared, dirty: true, deleted: true,
             localSeq: old.localSeq + 1, contentRevision: uuid(), updatedAt: new Date().toISOString() };
           rows.put(row); return { removed: true, row };
         });
         if (result.removed && result.row) advanceEditor(editor, result.row);
+        if (scope === owner && released.length) {
+          for (const id of released) pendingRelease.add(id);
+          // Device drafts have no cloud copy: their photos can go straight away.
+          // Account photos go once this deletion has synced (see cleanupPhotos).
+          if (owner === 'guest') releaseGuestPhotos();
+        }
         if (scope === owner) {
           if (result.row) cache.set(result.row.id, result.row);
           if (result.removed) emit({ type: 'removed', id: target });
@@ -559,7 +606,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     requireContext(context);
     await enqueue(() => {
       requireContext(context);
-      return write('photos', { ...asset, key: key(owner, asset.id), scope: owner, uploaded: false });
+      return write('photos', { ...asset, key: key(owner, asset.id), scope: owner, uploaded: false, storedAt: Date.now() });
     });
     requireContext(context);
     return { id: asset.id, blob: asset.blob, width: asset.width, height: asset.height };
@@ -587,21 +634,41 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     return asset;
   }
 
-  async function uploadPictures(schedule, context, transport) {
+  // Lists this account's cloud photos once: Map<photo id, upload time in ms>.
+  async function listCloudAssets(context, transport) {
+    const owner = context.owner, found = new Map();
+    for (let offset = 0; ; offset += LIST_PAGE) {
+      const { data, error } = await transport.storage.from(BUCKET).list(`${owner}/assets`,
+        { limit: LIST_PAGE, offset, sortBy: { column: 'name', order: 'asc' } });
+      requireContext(context);
+      if (error) throw syncError('Photos could not be checked.', classifySyncError(error), httpStatusOf(error));
+      for (const item of data || []) {
+        const match = ASSET_NAME.exec(item?.name || '');
+        // An unknown upload time counts as "just uploaded", which protects it.
+        const created = Date.parse(item?.created_at);
+        if (match) found.set(match[1].toLowerCase(), Number.isFinite(created) ? created : Date.now());
+      }
+      if (!Array.isArray(data) || data.length < LIST_PAGE) return found;
+    }
+  }
+
+  async function uploadPictures(schedule, context, transport, cloudAssets) {
     const owner = context.owner;
-    for (const id of assetIds(schedule)) {
+    const ids = assetIds(schedule);
+    if (!ids.length) return;
+    // Checked against the cloud, not only this device's "uploaded" mark: if a
+    // photo was removed elsewhere (for example after its routine was deleted on
+    // another device) but this device still has it, it is uploaded again.
+    const inCloud = await cloudAssets();
+    for (const id of ids) {
       requireContext(context);
       const asset = await read('photos', id, owner);
       requireContext(context);
-      if (!asset) {
-        // A schedule loaded from the server already refers to an uploaded photo.
-        const { error } = await transport.storage.from(BUCKET).download(`${owner}/assets/${id}.jpg`);
-        requireContext(context);
-        if (error) throw syncError('A picture is missing. Keep this device open and try syncing again.',
-          isNotFound(error) ? 'missing' : classifySyncError(error), httpStatusOf(error));
+      if (inCloud.has(id)) {
+        if (asset && !asset.uploaded) await write('photos', { ...asset, uploaded: true });
         continue;
       }
-      if (asset.uploaded) continue;
+      if (!asset) throw syncError('A picture is missing. Keep this device open and try syncing again.', 'missing', 404);
       const path = `${owner}/assets/${id}.jpg`;
       const { error } = await transport.storage.from(BUCKET).upload(path, asset.blob, { contentType: 'image/jpeg', upsert: false });
       requireContext(context);
@@ -609,6 +676,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
       if (error && String(error.statusCode || error.status) !== '409' && error.error !== 'Duplicate') {
         throw syncError('A picture could not be uploaded.', classifySyncError(error), httpStatusOf(error));
       }
+      inCloud.set(id, Date.now());
       await write('photos', { ...asset, uploaded: true });
     }
   }
@@ -668,9 +736,9 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     });
   }
 
-  async function pushRow(local, context, transport) {
+  async function pushRow(local, context, transport, cloudAssets) {
     const owner = context.owner;
-    if (!local.deleted) await uploadPictures(local.schedule, context, transport);
+    if (!local.deleted) await uploadPictures(local.schedule, context, transport, cloudAssets);
     requireContext(context);
     const { data, error, status: httpStatus } = await transport.rpc('myplan_save_schedule', {
       p_id: local.id, p_base_version: local.version, p_document: local.schedule, p_deleted: local.deleted,
@@ -704,10 +772,13 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
     if (pending.length) status('saving', 'Saving…');
     // Routine ID -> the content revision that could not sync in this run.
     const setAside = new Map();
-    let newer = 0;
+    let newer = 0, inventory = null;
+    // One listing per run, shared by every routine that has photos.
+    const cloudAssets = () => (inventory ??= listCloudAssets(context, transport)
+      .catch(error => { inventory = null; throw error; }));
     for (const local of pending) {
       requireContext(context);
-      try { await pushRow(local, context, transport); }
+      try { await pushRow(local, context, transport, cloudAssets); }
       catch (error) {
         const kind = classifySyncError(error);
         if (!ROW_LEVEL_FAILURES.has(kind)) throw error;
@@ -728,7 +799,13 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
           row = await changeRow(remote.id, owner, (local, rows) => {
             if (local?.dirty || (local && local.version >= remote.version)) return null;
             const incoming = remoteRecord(remote, owner);
-            rows.put(incoming); return incoming;
+            rows.put(incoming);
+            if (scope === owner) {
+              // Deleted on another device: its photos may now be unused here too.
+              if (incoming.deleted && local && !local.deleted) for (const id of assetIds(local.schedule)) pendingRelease.add(id);
+              if (!incoming.deleted) noteRefs(incoming.schedule);
+            }
+            return incoming;
           });
         } catch (failure) {
           // Keep this device's copy unchanged; the others still refresh.
@@ -744,6 +821,18 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
       if (unreadable) newer++;
     }
     if (newer) diagnose('sync.newer_document', { count: newer });
+    // Photos are cleaned up only after a completely clean run: nothing set
+    // aside, nothing unreadable and nothing still waiting on this device.
+    if (scope === owner && !setAside.size && !newer && ![...cache.values()].some(row => row.dirty)) {
+      try { await cleanupPhotos(context, transport, remoteRows); cleanupProblem = false; }
+      catch (failure) {
+        const kind = classifySyncError(failure);
+        if (kind === 'account') throw failure;
+        // Saving is unaffected; the cleanup is retried after the next clean sync.
+        cleanupProblem = true;
+        if (kind !== 'network') diagnose('cleanup.failed', { status: failure?.httpStatus || httpStatusOf(failure) });
+      }
+    }
     if (scope === owner) {
       syncProblem = setAside.size ? { kind: 'rejected', count: setAside.size }
         : newer ? { kind: 'newer', count: newer } : null;
@@ -757,6 +846,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
 
   async function sync() {
     clearTimeout(syncTimer);
+    if (erasing) return;
     if (syncing) return syncing;
     if (!client || !session || globalThis.navigator?.onLine === false) { reportLocal(); return; }
     const owner = session.user.id;
@@ -773,6 +863,173 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
       if (session && context.epoch !== accountEpoch) scheduleSync();
     });
     return syncing;
+  }
+
+  // True when another My Plan page in this browser is open. Without the Web
+  // Locks API (older browsers) other tabs cannot be seen, so this returns false.
+  async function otherTabsOpen() {
+    const locks = globalThis.navigator?.locks;
+    if (!locks?.query) return false;
+    try {
+      const { held = [] } = await locks.query();
+      return held.some(lock => lock?.name?.startsWith(TAB_LOCK_PREFIX) && lock.name !== tabLockName);
+    } catch { return true; }
+  }
+
+  // Deletes this device's photos for `owner` that no live routine uses and that
+  // shouldRemove(photo) selects. References are re-read inside the same
+  // transaction, so a routine saved meanwhile always keeps its photos.
+  function removeLocalPhotos(owner, shouldRemove) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['schedules', 'photos'], 'readwrite');
+      const schedules = tx.objectStore('schedules').index('scope').getAll(owner);
+      const photos = tx.objectStore('photos');
+      const stored = photos.index('scope').getAll(owner);
+      let removed = 0;
+      stored.onsuccess = () => {
+        const inUse = new Set();
+        for (const row of schedules.result || []) if (!row.deleted) for (const id of assetIds(row.schedule)) inUse.add(id);
+        for (const photo of stored.result || []) {
+          if (!inUse.has(photo.id) && shouldRemove(photo)) { photos.delete(photo.key); removed++; }
+        }
+      };
+      tx.oncomplete = () => resolve(removed);
+      tx.onerror = tx.onabort = () => reject(new Error('Device storage is unavailable.'));
+    });
+  }
+
+  const oldEnough = (time, now) => now - (Number.isFinite(time) ? time : 0) >= SWEEP_MIN_AGE_MS;
+
+  async function sweepGuestPhotos() {
+    try {
+      if (scope !== 'guest' || await otherTabsOpen()) return;
+      const now = Date.now();
+      await enqueue(() => removeLocalPhotos('guest', photo => oldEnough(photo.storedAt, now)));
+    } catch { /* Best effort; retried next time My Plan opens. */ }
+  }
+
+  function releaseGuestPhotos() {
+    const released = new Set(pendingRelease);
+    enqueue(async () => {
+      if (scope !== 'guest') return;
+      await removeLocalPhotos('guest', photo => released.has(photo.id));
+      for (const id of released) pendingRelease.delete(id);
+    }).catch(() => { /* Best effort; the next sweep removes it. */ });
+  }
+
+  /**
+   * Removes photos that no routine uses any more, in the cloud and on this
+   * device. Runs only after a clean sync. Photos of routines deleted since this
+   * page opened go straight away. Once per sign-in, when no other My Plan tab is
+   * open, it also sweeps older leftovers (for example replaced photos), but
+   * never a photo used since this page opened or one younger than a day.
+   */
+  async function cleanupPhotos(context, transport, remoteRows) {
+    const owner = context.owner;
+    const full = sweptEpoch !== context.epoch && !(await otherTabsOpen());
+    requireContext(context);
+    if (!full && !pendingRelease.size) return;
+    const released = new Set(pendingRelease);
+    const inUse = new Set();
+    for (const remote of remoteRows || []) if (!remote.deleted) for (const id of referencedIds(remote.document)) inUse.add(id);
+    for (const row of await readScope('schedules', owner)) if (!row.deleted) for (const id of assetIds(row.schedule)) inUse.add(id);
+    requireContext(context);
+    const now = Date.now();
+    const sweepable = (id, time) => released.has(id) || (full && !seenRefs.has(id) && oldEnough(time, now));
+    const targets = full
+      ? [...(await listCloudAssets(context, transport))].filter(([id, created]) => !inUse.has(id) && sweepable(id, created)).map(([id]) => id)
+      : [...released].filter(id => !inUse.has(id));
+    for (let i = 0; i < targets.length; i += REMOVE_BATCH) {
+      const { error } = await transport.storage.from(BUCKET)
+        .remove(targets.slice(i, i + REMOVE_BATCH).map(id => `${owner}/assets/${id}.jpg`));
+      requireContext(context);
+      if (error) throw syncError('Photos could not be removed.', classifySyncError(error), httpStatusOf(error));
+    }
+    await enqueue(() => {
+      requireContext(context);
+      return removeLocalPhotos(owner, photo => !inUse.has(photo.id) && sweepable(photo.id, photo.storedAt));
+    });
+    for (const id of released) pendingRelease.delete(id);
+    if (full) sweptEpoch = context.epoch;
+  }
+
+  function wipeLocal(owner) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['schedules', 'photos'], 'readwrite');
+      for (const name of ['schedules', 'photos']) {
+        const store = tx.objectStore(name);
+        const keys = store.index('scope').getAllKeys(owner);
+        keys.onsuccess = () => { for (const k of keys.result || []) store.delete(k); };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(new Error('This device’s copy could not be erased. Please try again.'));
+    });
+  }
+
+  function clearJournals(owner) {
+    try {
+      const storage = globalThis.localStorage, prefix = `${JOURNAL_PREFIX}${owner}:`, doomed = [];
+      for (let i = 0; i < storage.length; i++) if (storage.key(i)?.startsWith(prefix)) doomed.push(storage.key(i));
+      for (const journalKey of doomed) storage.removeItem(journalKey);
+    } catch { /* No journals can be written without localStorage either. */ }
+  }
+
+  /**
+   * Erases every routine and photo of the current account (or, signed out, this
+   * device's drafts). In the cloud each routine keeps only a content-free
+   * deletion marker so other devices remove their copies instead of uploading
+   * them again. Resolves { photosPending } when the routines are erased but some
+   * cloud photos could not be removed yet (the next clean sync retries them).
+   */
+  async function eraseAll() {
+    if (!initialized) throw new Error('Please wait for My Plan to finish opening, then try again.');
+    const context = captureContext(); requireContext(context);
+    const owner = context.owner, signedIn = owner !== 'guest';
+    if (await otherTabsOpen()) throw new Error('Please close other My Plan tabs, then try again.');
+    if (signedIn && globalThis.navigator?.onLine === false) throw new Error('Please connect to the internet to erase your account’s copy, then try again.');
+    erasing = true; clearTimeout(syncTimer);
+    let photosPending = false;
+    try {
+      await syncing; await writes;
+      requireContext(context);
+      if (signedIn) {
+        const transport = dataClient(context);
+        const { error, status: httpStatus } = await transport.rpc('myplan_erase_all');
+        requireContext(context);
+        if (error) {
+          const kind = classifySyncError(error, httpStatus);
+          if (!['network', 'account'].includes(kind)) diagnose('erase.failed', { status: httpStatusOf(error, httpStatus) });
+          throw new Error(kind === 'auth' ? 'Please sign in again, then erase.' : 'The erase did not finish. Nothing was removed from this device. Please try again.');
+        }
+        try {
+          const ids = [...(await listCloudAssets(context, transport)).keys()];
+          for (let i = 0; i < ids.length; i += REMOVE_BATCH) {
+            const { error: removeError } = await transport.storage.from(BUCKET)
+              .remove(ids.slice(i, i + REMOVE_BATCH).map(id => `${owner}/assets/${id}.jpg`));
+            requireContext(context);
+            if (removeError) throw syncError('Photos could not be removed.', classifySyncError(removeError), httpStatusOf(removeError));
+          }
+        } catch (failure) {
+          if (classifySyncError(failure) === 'account') throw failure;
+          // The routines no longer refer to these photos, so the normal cleanup
+          // removes them after a later sync.
+          photosPending = true;
+          if (classifySyncError(failure) !== 'network') diagnose('erase.failed', { status: failure?.httpStatus || httpStatusOf(failure) });
+        }
+      }
+      await enqueue(() => { requireContext(context); return wipeLocal(owner); });
+      clearJournals(owner);
+      if (scope === owner) {
+        cache = new Map(); pendingRelease = new Set(); seenRefs = new Set();
+        syncProblem = null; cleanupProblem = photosPending;
+        sweptEpoch = photosPending ? -1 : context.epoch;
+        emit({ type: 'refresh' });
+      }
+      return { photosPending };
+    } finally {
+      erasing = false;
+      if (scope === owner) reportLocal();
+    }
   }
 
   async function signIn(email, password) {
@@ -960,6 +1217,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
 
   function destroy() {
     destroyed = true; clearTimeout(syncTimer); authSubscription?.unsubscribe(); channel?.close();
+    releaseTabLock?.();
     globalThis.removeEventListener?.('online', scheduleSync);
     globalThis.removeEventListener?.('focus', scheduleSync);
     db?.close();
@@ -968,7 +1226,7 @@ export function createStore({ onChange = () => {}, onStatus = () => {}, onConfli
   const api = { init, list, get, beginEdit, save, remove, duplicate, putPhoto, getPhoto, sync,
     flushLocal: async () => { await writes; },
     flush: async () => { await writes; await sync(); await writes; },
-    signIn, sendMagicLink, signOut, claimGuestDrafts, hasGuestDrafts,
+    signIn, sendMagicLink, signOut, claimGuestDrafts, hasGuestDrafts, eraseAll,
     getSession: () => session ? { user: { id: session.user.id, email: session.user.email } } : null,
     getStatus: () => ({ ...latestStatus }), configured, exportBackup, importBackup, destroy };
   return api;

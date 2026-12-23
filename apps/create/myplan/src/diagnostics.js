@@ -8,11 +8,11 @@
  */
 export const DIAGNOSTICS_ENDPOINT = '/.netlify/functions/myplan-diagnostic';
 // Bump with releases that change sync or storage behaviour.
-export const APP_VERSION = '2026-12-10';
+export const APP_VERSION = '2026-12-11';
 export const DIAGNOSTIC_CODES = Object.freeze([
   'local.open_failed', 'local.save_failed',
   'sync.auth', 'sync.unknown', 'sync.rejected', 'sync.missing', 'sync.unreadable', 'sync.newer_document',
-  'claim.not_added', 'pdf.failed',
+  'claim.not_added', 'pdf.failed', 'cleanup.failed', 'erase.failed',
 ]);
 
 const boundedInteger = (value, max) => {
